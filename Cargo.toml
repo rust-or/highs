@@ -9,5 +9,9 @@ repository = "https://github.com/rust-or/highs"
 keywords = ["linear-programming", "optimization", "math", "solver"]
 
 [dependencies]
-highs-sys = "1.14.3"
+highs-sys = "1.16.1"
 log = "0.4.27"
+
+[features]
+# Build HiGHS with the HiPO interior-point solver. Adds Apache-2.0 and BSD-3-Clause code to the binary: see README.
+hipo = ["highs-sys/hipo"]
