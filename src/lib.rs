@@ -1601,6 +1601,28 @@ mod test {
         assert_eq!(solved.objective_value(), 1.0);
     }
 
+    // Only the feature-on direction: highs-sys <= 1.16.1 builds without HiPO can still load
+    // a system libhighs_extras at runtime and accept "hipo".
+    #[cfg(feature = "hipo")]
+    #[test]
+    fn test_hipo_solver() {
+        // max 2x + 3y  s.t.  y <= 6,  10 <= x + 2y <= 14,  8 <= 2x + y,  0 <= x <= 3,  1 <= y
+        let mut pb = RowProblem::new();
+        let x = pb.add_column(2., 0..=3);
+        let y = pb.add_column(3., 1..);
+        pb.add_row(..=6, [(y, 1.)]);
+        pb.add_row(10..=14, [(x, 1.), (y, 2.)]);
+        pb.add_row(8.., [(x, 2.), (y, 1.)]);
+        let mut model = pb.optimise(Sense::Maximise);
+        model.make_quiet();
+        assert!(model.try_set_option("solver", "hipo").is_ok());
+        // Presolve could solve this small LP without calling HiPO.
+        model.set_option("presolve", "off");
+        let solved = model.solve();
+        assert_eq!(solved.status(), HighsModelStatus::Optimal);
+        assert!((solved.objective_value() - 22.5).abs() < 1e-6);
+    }
+
     #[test]
     fn test_set_threads() {
         // Verify that the option is accepted by the solver by reading it back

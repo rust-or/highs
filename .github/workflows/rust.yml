@@ -23,5 +23,7 @@ jobs:
       run: cargo build
     - name: Run tests
       run: cargo test
+    - name: Run tests with HiPO
+      run: cargo test --features hipo
     - name: Clippy
       run: cargo clippy --all-targets --all-features -- -D warnings
