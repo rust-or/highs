@@ -725,7 +725,7 @@ impl Model {
     /// The model status after the last solve ([`HighsModelStatus::NotSet`] before any solve).
     pub fn status(&self) -> HighsModelStatus {
         let model_status = unsafe { Highs_getModelStatus(self.highs.unsafe_mut_ptr()) };
-        HighsModelStatus::try_from(model_status).unwrap()
+        HighsModelStatus::from_raw_or_unknown(model_status)
     }
 
     /// The objective value after the last solve.
