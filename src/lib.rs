@@ -270,6 +270,7 @@ macro_rules! highs_call {
 #[derive(Debug)]
 pub struct Model {
     highs: HighsPtr,
+    linear_objective_cache: Vec<LinearObjective>,
 }
 
 /// A linear objective to add to a [`Model`].
@@ -327,6 +328,7 @@ impl std::error::Error for LinearObjectiveError {}
 #[derive(Debug)]
 pub struct SolvedModel {
     highs: HighsPtr,
+    linear_objective_cache: Vec<LinearObjective>,
 }
 
 /// The kind of values a variable (column) may take.
@@ -506,7 +508,7 @@ impl Model {
         let mut highs = HighsPtr::default();
         highs.make_quiet();
         Self::pass_problem(&mut highs, &problem.into())?;
-        Ok(Self { highs })
+        Ok(Self { highs, linear_objective_cache: vec![] })
     }
 
     /// Replaces the model with the given problem, but keeps the HiGHS instance and its options.
@@ -551,6 +553,7 @@ impl Model {
     ///
     /// Returns the error status value if HIGHS returned an error status.
     pub fn try_clear_model(&mut self) -> Result<(), HighsStatus> {
+        self.linear_objective_cache.clear();
         unsafe { highs_call!(Highs_clearModel(self.highs.mut_ptr())) }?;
         Ok(())
     }
@@ -692,8 +695,10 @@ impl Model {
 
     /// Find the optimal value for the problem, return an error if the problem is incoherent
     pub fn try_solve(mut self) -> Result<SolvedModel, HighsStatus> {
-        unsafe { highs_call!(Highs_run(self.highs.mut_ptr())) }
-            .map(|_| SolvedModel { highs: self.highs })
+        unsafe { highs_call!(Highs_run(self.highs.mut_ptr())) }.map(|_| SolvedModel {
+            highs: self.highs,
+            linear_objective_cache: self.linear_objective_cache,
+        })
     }
 
     /// Find the optimal value for the problem, keeping the model alive.
@@ -838,6 +843,8 @@ impl Model {
             ))
         }
         .map_err(LinearObjectiveError::Highs)?;
+
+        self.linear_objective_cache.push(objective);
         Ok(())
     }
 
@@ -1426,6 +1433,7 @@ impl From<SolvedModel> for Model {
     fn from(solved: SolvedModel) -> Self {
         Self {
             highs: solved.highs,
+            linear_objective_cache: solved.linear_objective_cache,
         }
     }
 }
@@ -1538,7 +1546,18 @@ impl Clone for Model {
                 Highs_setBasis(highs.mut_ptr(), col_status.as_ptr(), row_status.as_ptr());
             }
         }
-        Self { highs }
+
+        let mut res = Self {
+            highs,
+            linear_objective_cache: vec![],
+        };
+        for objective in &self.linear_objective_cache {
+            res.try_add_linear_objective(objective.clone())
+                .expect("Re-applying linear objectives failed in cloning");
+        }
+        debug_assert!(self.linear_objective_cache.len() == res.linear_objective_cache.len());
+
+        res
     }
 }
 

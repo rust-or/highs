@@ -1,4 +1,6 @@
-use highs::{Col, ColProblem, HessianFormat, HighsModelStatus, Model, RowProblem, Sense};
+use highs::{
+    Col, ColProblem, HessianFormat, HighsModelStatus, LinearObjective, Model, RowProblem, Sense,
+};
 
 /// max x + 2y s.t. 3x + y <= 6, solved: x = 0, y = 6
 fn solved_lp() -> (Model, Col) {
@@ -99,4 +101,22 @@ fn clone_preserves_semi_variables() {
             }
         }
     }
+}
+
+#[test]
+fn clone_preserves_linear_objectives() {
+    // Column costs alone give (0, 1); the blended objectives give (1, 0).
+    let mut pb = RowProblem::new();
+    let x = pb.add_column(1., 0..=1);
+    let y = pb.add_column(0., 0..=1);
+    pb.add_row(1.., [(x, 1.), (y, 1.)]);
+    let mut model = pb.optimise(Sense::Minimise);
+    let mut max_x = LinearObjective::new(vec![1., 0.]);
+    max_x.weight = -1.;
+    model.try_add_linear_objective(max_x).unwrap();
+    model.set_option("blend_multi_objectives", true);
+    let mut clone = model.clone();
+    clone.set_option("blend_multi_objectives", true);
+    assert_eq!(model.solve().get_solution().columns(), &[1., 0.]);
+    assert_eq!(clone.solve().get_solution().columns(), &[1., 0.]); // fails: [0., 1.]
 }
