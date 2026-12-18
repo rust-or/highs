@@ -724,40 +724,19 @@ impl Model {
 
     /// The model status after the last solve ([`HighsModelStatus::NotSet`] before any solve).
     pub fn status(&self) -> HighsModelStatus {
-        let model_status = unsafe { Highs_getModelStatus(self.highs.unsafe_mut_ptr()) };
-        HighsModelStatus::from_raw_or_unknown(model_status)
+        self.highs.status()
     }
 
     /// The objective value after the last solve.
     ///
     /// If an error occurs (e.g. the model is infeasible) then the returned value may be zero.
     pub fn objective_value(&self) -> f64 {
-        unsafe { Highs_getObjectiveValue(self.as_ptr()) }
+        self.highs.objective_value()
     }
 
     /// The solution found by the last solve.
     pub fn get_solution(&self) -> Solution {
-        let cols = self.num_cols();
-        let rows = self.num_rows();
-        let mut colvalue: Vec<f64> = vec![0.; cols];
-        let mut coldual: Vec<f64> = vec![0.; cols];
-        let mut rowvalue: Vec<f64> = vec![0.; rows];
-        let mut rowdual: Vec<f64> = vec![0.; rows];
-        unsafe {
-            Highs_getSolution(
-                self.highs.unsafe_mut_ptr(),
-                colvalue.as_mut_ptr(),
-                coldual.as_mut_ptr(),
-                rowvalue.as_mut_ptr(),
-                rowdual.as_mut_ptr(),
-            );
-        }
-        Solution {
-            colvalue,
-            coldual,
-            rowvalue,
-            rowdual,
-        }
+        self.highs.get_solution()
     }
 
     /// Adds a new constraint to the highs model.
@@ -1511,6 +1490,42 @@ impl HighsPtr {
         let n = unsafe { Highs_getNumRows(self.0) };
         n.try_into()
     }
+
+    fn status(&self) -> HighsModelStatus {
+        let s = unsafe { Highs_getModelStatus(self.unsafe_mut_ptr()) };
+        HighsModelStatus::from_raw_or_unknown(s)
+    }
+
+    fn objective_value(&self) -> f64 {
+        unsafe { Highs_getObjectiveValue(self.ptr()) }
+    }
+
+    fn get_solution(&self) -> Solution {
+        let cols = self.num_cols().expect("invalid number of columns");
+        let rows = self.num_rows().expect("invalid number of rows");
+        let mut colvalue: Vec<f64> = vec![0.; cols];
+        let mut coldual: Vec<f64> = vec![0.; cols];
+        let mut rowvalue: Vec<f64> = vec![0.; rows];
+        let mut rowdual: Vec<f64> = vec![0.; rows];
+
+        // Get the primal and dual solution
+        unsafe {
+            Highs_getSolution(
+                self.unsafe_mut_ptr(),
+                colvalue.as_mut_ptr(),
+                coldual.as_mut_ptr(),
+                rowvalue.as_mut_ptr(),
+                rowdual.as_mut_ptr(),
+            );
+        }
+
+        Solution {
+            colvalue,
+            coldual,
+            rowvalue,
+            rowdual,
+        }
+    }
 }
 
 impl SolvedModel {
@@ -1528,13 +1543,12 @@ impl SolvedModel {
     ///
     /// If an error occurs (e.g. the model is infeasible) then the returned value may be zero.
     pub fn objective_value(&self) -> f64 {
-        unsafe { highs_sys::Highs_getObjectiveValue(self.as_ptr()) }
+        self.highs.objective_value()
     }
 
     /// The model status of the solution. Should be Optimal if everything went well.
     pub fn status(&self) -> HighsModelStatus {
-        let model_status = unsafe { Highs_getModelStatus(self.highs.unsafe_mut_ptr()) };
-        HighsModelStatus::from_raw_or_unknown(model_status)
+        self.highs.status()
     }
 
     /// The mip gap of the solution. Should be 0.0 if an optimal solution was
@@ -1555,30 +1569,7 @@ impl SolvedModel {
 
     /// Get the solution to the problem
     pub fn get_solution(&self) -> Solution {
-        let cols = self.num_cols();
-        let rows = self.num_rows();
-        let mut colvalue: Vec<f64> = vec![0.; cols];
-        let mut coldual: Vec<f64> = vec![0.; cols];
-        let mut rowvalue: Vec<f64> = vec![0.; rows];
-        let mut rowdual: Vec<f64> = vec![0.; rows];
-
-        // Get the primal and dual solution
-        unsafe {
-            Highs_getSolution(
-                self.highs.unsafe_mut_ptr(),
-                colvalue.as_mut_ptr(),
-                coldual.as_mut_ptr(),
-                rowvalue.as_mut_ptr(),
-                rowdual.as_mut_ptr(),
-            );
-        }
-
-        Solution {
-            colvalue,
-            coldual,
-            rowvalue,
-            rowdual,
-        }
+        self.highs.get_solution()
     }
 
     /// Read a `HighsInt`-typed solution info value by name and widen it to
@@ -1663,11 +1654,13 @@ impl SolvedModel {
     }
 
     /// Number of variables
+    #[allow(dead_code)]
     fn num_cols(&self) -> usize {
         self.highs.num_cols().expect("invalid number of columns")
     }
 
     /// Number of constraints
+    #[allow(dead_code)]
     fn num_rows(&self) -> usize {
         self.highs.num_rows().expect("invalid number of rows")
     }
