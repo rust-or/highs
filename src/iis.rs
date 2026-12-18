@@ -20,11 +20,11 @@ use crate::{
 /// # Search strategy
 ///
 /// How hard HiGHS searches depends on the `iis_strategy` option
-/// (see [`Model::set_option`](crate::Model::set_option) and [`iis_strategy`](https://github.com/ERGO-Code/HiGHS/blob/master/docs/src/guide/advanced.md#irreducible-infeasibility-system-iis-detectionid-highs-iis)).
-/// - `0` (the default) only finds trivial subsystems: inconsistent bounds, or a single row that
+/// (see [`Model::set_option`](crate::Model::set_option) and [`iis_strategy`](https://ergo-code.github.io/HiGHS/dev/guide/advanced/#highs-iis)
+/// - `0` (light, the default) only finds trivial subsystems: inconsistent bounds, or a single row that
 ///   cannot be satisfied within the bounds of its columns. Otherwise, the IIS is empty.
-/// - `2` searches the whole model, and may return a subsystem that is not irreducible (minimal).
-/// - `6` (`2 + 4`) also reduces the subsystem to an irreducible one, at a higher cost.
+/// - `6` (`2 + 4``) searches the whole model, reduces the subsystem to an irreducible one, and prioritizes rows.
+/// - `14` (`2 + 4 + 8`) same as the above, but prioritizes columns.
 ///
 /// HiGHS also flags some columns and rows as "maybe in conflict":
 /// the members of a subsystem not proven irreducible, and every column and row when it finds no subsystem.
