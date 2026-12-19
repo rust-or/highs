@@ -532,6 +532,7 @@ impl Model {
     /// (see [`Model::set_sense`]), and a [RowProblem] is first converted to a [ColProblem].
     ///
     /// Returns an error if the problem is incoherent.
+    /// In this case, the model is left empty (as the previous problem is cleared first).
     pub fn try_overwrite<P: Into<Problem<ColMatrix>>>(
         &mut self,
         problem: P,
@@ -1791,14 +1792,12 @@ impl SolvedModel {
     }
 
     /// Number of variables
-    #[allow(dead_code)]
-    fn num_cols(&self) -> usize {
+    pub fn num_cols(&self) -> usize {
         self.highs.num_cols().expect("invalid number of columns")
     }
 
     /// Number of constraints
-    #[allow(dead_code)]
-    fn num_rows(&self) -> usize {
+    pub fn num_rows(&self) -> usize {
         self.highs.num_rows().expect("invalid number of rows")
     }
 }
