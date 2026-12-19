@@ -103,9 +103,8 @@ fn clone_preserves_semi_variables() {
     }
 }
 
-#[test]
-fn clone_preserves_linear_objectives() {
-    // Column costs alone give (0, 1); the blended objectives give (1, 0).
+/// 2 columns and one extra linear objective with 2 coefficients, maximising x
+fn model_with_extra_objective() -> Model {
     let mut pb = RowProblem::new();
     let x = pb.add_column(1., 0..=1);
     let y = pb.add_column(0., 0..=1);
@@ -114,9 +113,50 @@ fn clone_preserves_linear_objectives() {
     let mut max_x = LinearObjective::new(vec![1., 0.]);
     max_x.weight = -1.;
     model.try_add_linear_objective(max_x).unwrap();
+    model
+}
+
+#[test]
+fn clone_preserves_linear_objectives() {
+    // Column costs alone give (0, 1); the blended objectives give (1, 0).
+    let mut model = model_with_extra_objective();
     model.set_option("blend_multi_objectives", true);
     let mut clone = model.clone();
     clone.set_option("blend_multi_objectives", true);
     assert_eq!(model.solve().get_solution().columns(), &[1., 0.]);
-    assert_eq!(clone.solve().get_solution().columns(), &[1., 0.]); // fails: [0., 1.]
+    assert_eq!(clone.solve().get_solution().columns(), &[1., 0.]);
+}
+
+/// `overwrite` clears the linear objectives, so the clone must not get them back from the cache.
+#[test]
+fn overwrite_then_clone() {
+    let mut model = model_with_extra_objective();
+    // min 0.5x + y: optimum at (0, 0), or (1, 0) if blended with the stale objective maximising x
+    let mut pb = RowProblem::new();
+    pb.add_column(0.5, 0..=1);
+    pb.add_column(1., 0..=1);
+    model.overwrite(pb);
+    model.set_option("blend_multi_objectives", true);
+    let mut clone = model.clone();
+    clone.set_option("blend_multi_objectives", true);
+    assert_eq!(model.solve().get_solution().columns(), &[0., 0.]);
+    assert_eq!(clone.solve().get_solution().columns(), &[0., 0.]);
+}
+
+/// Adding a column after a linear objective leaves the objective with too few coefficients.
+/// HiGHS accepts the model anyway, so `clone()` must not panic.
+#[test]
+fn objective_then_add_col_then_clone() {
+    let mut model = model_with_extra_objective();
+    model.add_col(0., 0..=1, []); // now 3 columns, but the cached objective has 2 coefficients
+    let _ = model.clone();
+}
+
+/// HiGHS refuses a linear objective on a QP, so replaying the objective cache fails.
+/// The original model only errors at solve time, so `clone()` must not panic.
+#[test]
+fn objective_then_hessian_then_clone() {
+    let mut model = model_with_extra_objective();
+    model.pass_hessian(HessianFormat::Triangular, [[(0, 1.)], [(1, 1.)]]); // turns it into a QP
+    let _ = model.clone();
 }
