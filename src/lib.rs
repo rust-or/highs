@@ -730,11 +730,16 @@ impl Model {
     /// The objective value after the last solve.
     ///
     /// If an error occurs (e.g. the model is infeasible) then the returned value may be zero.
+    /// It is also zero when there is no current solution: before the first solve, after
+    /// [`Model::clear_solver`], or after any change to the model. Check [`Model::status`] first.
     pub fn objective_value(&self) -> f64 {
         self.highs.objective_value()
     }
 
     /// The solution found by the last solve.
+    ///
+    /// When there is no current solution (before the first solve, after [`Model::clear_solver`],
+    /// or after any change to the model), every value is zero. Check [`Model::status`] first.
     pub fn get_solution(&self) -> Solution {
         self.highs.get_solution()
     }
