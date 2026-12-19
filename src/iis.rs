@@ -10,7 +10,7 @@ use crate::{
 
 /// An infeasible subsystem (IIS) of a model:
 /// bounds of some of its columns (variables) and rows (constraints) that together are infeasible.
-/// Depending on the [`iis_strategy`](https://github.com/ERGO-Code/HiGHS/blob/master/docs/src/guide/advanced.md#irreducible-infeasibility-system-iis-detectionid-highs-iis) option used,
+/// Depending on the [`iis_strategy`](https://ergo-code.github.io/HiGHS/dev/guide/advanced/#highs-iis) option used,
 /// the subsystem could also be reduced to a minimal (irreducible) one.
 ///
 /// Returned by [`SolvedModel::get_iis`] and [`Model::get_iis`](crate::Model::get_iis).
@@ -20,10 +20,10 @@ use crate::{
 /// # Search strategy
 ///
 /// How hard HiGHS searches depends on the `iis_strategy` option
-/// (see [`Model::set_option`](crate::Model::set_option) and [`iis_strategy`](https://ergo-code.github.io/HiGHS/dev/guide/advanced/#highs-iis)
+/// (see [`Model::set_option`](crate::Model::set_option) and [`iis_strategy`](https://ergo-code.github.io/HiGHS/dev/guide/advanced/#highs-iis)):
 /// - `0` (light, the default) only finds trivial subsystems: inconsistent bounds, or a single row that
 ///   cannot be satisfied within the bounds of its columns. Otherwise, the IIS is empty.
-/// - `6` (`2 + 4``) searches the whole model, reduces the subsystem to an irreducible one, and prioritizes rows.
+/// - `6` (`2 + 4`) searches the whole model, reduces the subsystem to an irreducible one, and prioritizes rows.
 /// - `14` (`2 + 4 + 8`) same as the above, but prioritizes columns.
 ///
 /// HiGHS also flags some columns and rows as "maybe in conflict":
@@ -42,7 +42,7 @@ use crate::{
 /// HiGHS checks the subsystem on the continuous relaxation of the model, ignoring integrality.
 /// An infeasibility that only comes from integrality is thus never returned:
 /// - with the default `iis_strategy` (`0`), the IIS is empty;
-/// - with a search of the whole model (e.g. `iis_strategy` `2` or `6`), the search keeps
+/// - with a search of the whole model (e.g. `iis_strategy` `6` or `14`), the search keeps
 ///   integrality, but the check fails, and the `try_get_iis` methods return `Err(HighsStatus::Warning)`.
 ///
 /// Semi-continuous and semi-integer columns are not relaxed: whatever the `iis_strategy`, HiGHS
@@ -93,7 +93,7 @@ impl HighsPtr {
         let mut col_bound: Vec<HighsInt> = vec![0; cols];
         let mut row_bound: Vec<HighsInt> = vec![0; rows];
 
-        // The per-column and per-row statuses are not requested: HiGHS (1.15) leaves them
+        // The per-column and per-row statuses are not requested: HiGHS leaves them
         // unset when it cannot check the subsystem, but still copies them.
         let status = unsafe {
             highs_call!(Highs_getIis(
@@ -123,20 +123,22 @@ impl HighsPtr {
         let columns = col_index
             .into_iter()
             .zip(col_bound)
-            .map(|(i, b)| Ok((Col(i.try_into()?), bound_status(b))))
+            .map(|(i, b)| Ok((Col(i.try_into()?), bound_status(b)?)))
             .collect::<Result<_, HighsStatus>>()?;
         let rows = row_index
             .into_iter()
             .zip(row_bound)
-            .map(|(i, b)| (Row(i), bound_status(b)))
-            .collect();
+            .map(|(i, b)| Ok((Row(i), bound_status(b)?)))
+            .collect::<Result<_, HighsStatus>>()?;
         Ok(Iis { columns, rows })
     }
 }
 
-fn bound_status(raw: HighsInt) -> HighsIisBoundStatus {
-    HighsIisBoundStatus::try_from(raw)
-        .unwrap_or_else(|e| panic!("HiGHS returned an unrecognized IIS bound status: {e:?}"))
+fn bound_status(raw: HighsInt) -> Result<HighsIisBoundStatus, HighsStatus> {
+    HighsIisBoundStatus::try_from(raw).map_err(|e| {
+        log::error!("HiGHS returned an unrecognized IIS bound status: {e:?}");
+        HighsStatus::Error
+    })
 }
 
 impl SolvedModel {
