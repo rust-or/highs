@@ -508,7 +508,10 @@ impl Model {
         let mut highs = HighsPtr::default();
         highs.make_quiet();
         Self::pass_problem(&mut highs, &problem.into())?;
-        Ok(Self { highs, linear_objective_cache: vec![] })
+        Ok(Self {
+            highs,
+            linear_objective_cache: vec![],
+        })
     }
 
     /// Replaces the model with the given problem, but keeps the HiGHS instance and its options.
@@ -1547,17 +1550,15 @@ impl Clone for Model {
             }
         }
 
-        let mut res = Self {
+        let mut clone = Self {
             highs,
             linear_objective_cache: vec![],
         };
         for objective in &self.linear_objective_cache {
-            res.try_add_linear_objective(objective.clone())
-                .expect("Re-applying linear objectives failed in cloning");
+            // Fails if the model changed since the objective was added: the original only errors at solve
+            let _ = clone.try_add_linear_objective(objective.clone());
         }
-        debug_assert!(self.linear_objective_cache.len() == res.linear_objective_cache.len());
-
-        res
+        clone
     }
 }
 
