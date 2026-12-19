@@ -112,7 +112,7 @@ impl TryFrom<c_int> for HighsModelStatus {
             MODEL_STATUS_REACHED_INTERRUPT => Ok(Self::ReachedInterrupt),
             MODEL_STATUS_REACHED_MEMORY_LIMIT => Ok(Self::ReachedMemoryLimit),
             MODEL_STATUS_HIGHS_INTERRUPT => Ok(Self::HighsInterrupt),
-            n => Err(InvalidStatus(n))
+            n => Err(InvalidStatus(n)),
         }
     }
 }
@@ -166,6 +166,33 @@ impl TryFrom<c_int> for HighsSolutionStatus {
             SOLUTION_STATUS_NONE => Ok(Self::None),
             SOLUTION_STATUS_INFEASIBLE => Ok(Self::Infeasible),
             SOLUTION_STATUS_FEASIBLE => Ok(Self::Feasible),
+            n => Err(InvalidStatus(n)),
+        }
+    }
+}
+
+/// The status of a bound of a column or row that is part of an IIS.
+#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Ord, Eq)]
+pub enum HighsIisBoundStatus {
+    /// The column or row is free
+    Free = IIS_BOUND_STATUS_FREE as isize,
+    /// The lower bound is part of the IIS
+    Lower = IIS_BOUND_STATUS_LOWER as isize,
+    /// The upper bound is part of the IIS
+    Upper = IIS_BOUND_STATUS_UPPER as isize,
+    /// Both bounds are part of the IIS
+    Boxed = IIS_BOUND_STATUS_BOXED as isize,
+}
+
+impl TryFrom<c_int> for HighsIisBoundStatus {
+    type Error = InvalidStatus;
+
+    fn try_from(value: c_int) -> Result<Self, Self::Error> {
+        match value {
+            IIS_BOUND_STATUS_FREE => Ok(Self::Free),
+            IIS_BOUND_STATUS_LOWER => Ok(Self::Lower),
+            IIS_BOUND_STATUS_UPPER => Ok(Self::Upper),
+            IIS_BOUND_STATUS_BOXED => Ok(Self::Boxed),
             n => Err(InvalidStatus(n)),
         }
     }
