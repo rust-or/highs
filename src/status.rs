@@ -112,7 +112,7 @@ impl TryFrom<c_int> for HighsModelStatus {
             MODEL_STATUS_REACHED_INTERRUPT => Ok(Self::ReachedInterrupt),
             MODEL_STATUS_REACHED_MEMORY_LIMIT => Ok(Self::ReachedMemoryLimit),
             MODEL_STATUS_HIGHS_INTERRUPT => Ok(Self::HighsInterrupt),
-            n => Err(InvalidStatus(n))
+            n => Err(InvalidStatus(n)),
         }
     }
 }
