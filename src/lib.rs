@@ -270,6 +270,7 @@ macro_rules! highs_call {
 #[derive(Debug)]
 pub struct Model {
     highs: HighsPtr,
+    linear_objective_cache: Vec<LinearObjective>,
 }
 
 /// A linear objective to add to a [`Model`].
@@ -327,6 +328,7 @@ impl std::error::Error for LinearObjectiveError {}
 #[derive(Debug)]
 pub struct SolvedModel {
     highs: HighsPtr,
+    linear_objective_cache: Vec<LinearObjective>,
 }
 
 /// The kind of values a variable (column) may take.
@@ -506,7 +508,10 @@ impl Model {
         let mut highs = HighsPtr::default();
         highs.make_quiet();
         Self::pass_problem(&mut highs, &problem.into())?;
-        Ok(Self { highs })
+        Ok(Self {
+            highs,
+            linear_objective_cache: vec![],
+        })
     }
 
     /// Replaces the model with the given problem, but keeps the HiGHS instance and its options.
@@ -527,6 +532,7 @@ impl Model {
     /// (see [`Model::set_sense`]), and a [RowProblem] is first converted to a [ColProblem].
     ///
     /// Returns an error if the problem is incoherent.
+    /// In this case, the model is left empty (as the previous problem is cleared first).
     pub fn try_overwrite<P: Into<Problem<ColMatrix>>>(
         &mut self,
         problem: P,
@@ -551,6 +557,7 @@ impl Model {
     ///
     /// Returns the error status value if HIGHS returned an error status.
     pub fn try_clear_model(&mut self) -> Result<(), HighsStatus> {
+        self.linear_objective_cache.clear();
         unsafe { highs_call!(Highs_clearModel(self.highs.mut_ptr())) }?;
         Ok(())
     }
@@ -692,8 +699,10 @@ impl Model {
 
     /// Find the optimal value for the problem, return an error if the problem is incoherent
     pub fn try_solve(mut self) -> Result<SolvedModel, HighsStatus> {
-        unsafe { highs_call!(Highs_run(self.highs.mut_ptr())) }
-            .map(|_| SolvedModel { highs: self.highs })
+        unsafe { highs_call!(Highs_run(self.highs.mut_ptr())) }.map(|_| SolvedModel {
+            highs: self.highs,
+            linear_objective_cache: self.linear_objective_cache,
+        })
     }
 
     /// Find the optimal value for the problem, keeping the model alive.
@@ -838,6 +847,8 @@ impl Model {
             ))
         }
         .map_err(LinearObjectiveError::Highs)?;
+
+        self.linear_objective_cache.push(objective);
         Ok(())
     }
 
@@ -1426,7 +1437,129 @@ impl From<SolvedModel> for Model {
     fn from(solved: SolvedModel) -> Self {
         Self {
             highs: solved.highs,
+            linear_objective_cache: solved.linear_objective_cache,
         }
+    }
+}
+
+/// Cloning a model copies its problem data (variables, constraints, integrality, Hessian,
+/// objective sense and offset) and, when it has a valid basis, that basis,
+/// so that solving the clone warm-starts from it.
+/// A model modified since its last solve has no valid basis.
+///
+/// Solver options are **not** copied: set them again on the clone.
+impl Clone for Model {
+    fn clone(&self) -> Self {
+        let num_col = self.num_cols();
+        let num_row = self.num_rows();
+        let num_nz: usize = unsafe { Highs_getNumNz(self.as_ptr()) }
+            .try_into()
+            .expect("num nz does not fit usize");
+        let q_num_nz: usize = unsafe { Highs_getHessianNumNz(self.as_ptr()) }
+            .try_into()
+            .expect("hessian num nz does not fit usize");
+
+        let (mut out_num_col, mut out_num_row, mut out_num_nz, mut out_q_num_nz) = (0, 0, 0, 0);
+        let mut sense: HighsInt = 0;
+        let mut offset = 0.;
+        let mut col_cost = vec![0.; num_col];
+        let mut col_lower = vec![0.; num_col];
+        let mut col_upper = vec![0.; num_col];
+        let mut row_lower = vec![0.; num_row];
+        let mut row_upper = vec![0.; num_row];
+        let mut a_start: Vec<HighsInt> = vec![0; num_col];
+        let mut a_index: Vec<HighsInt> = vec![0; num_nz];
+        let mut a_value = vec![0.; num_nz];
+        let mut q_start: Vec<HighsInt> = vec![0; num_col];
+        let mut q_index: Vec<HighsInt> = vec![0; q_num_nz];
+        let mut q_value = vec![0.; q_num_nz];
+        // left untouched by HiGHS when the model has no integrality information
+        let mut integrality = vec![VAR_TYPE_CONTINUOUS; num_col];
+        unsafe {
+            highs_call!(Highs_getModel(
+                self.as_ptr(),
+                MATRIX_FORMAT_COLUMN_WISE,
+                kHighsHessianFormatTriangular,
+                &mut out_num_col,
+                &mut out_num_row,
+                &mut out_num_nz,
+                &mut out_q_num_nz,
+                &mut sense,
+                &mut offset,
+                col_cost.as_mut_ptr(),
+                col_lower.as_mut_ptr(),
+                col_upper.as_mut_ptr(),
+                row_lower.as_mut_ptr(),
+                row_upper.as_mut_ptr(),
+                a_start.as_mut_ptr(),
+                a_index.as_mut_ptr(),
+                a_value.as_mut_ptr(),
+                q_start.as_mut_ptr(),
+                q_index.as_mut_ptr(),
+                q_value.as_mut_ptr(),
+                integrality.as_mut_ptr()
+            ))
+        }
+        .expect("Highs_getModel failed");
+
+        let mut highs = HighsPtr::default();
+        highs.make_quiet();
+        let is_mip = integrality.iter().any(|&i| i != VAR_TYPE_CONTINUOUS);
+        unsafe {
+            highs_call!(Highs_passModel(
+                highs.mut_ptr(),
+                out_num_col,
+                out_num_row,
+                out_num_nz,
+                out_q_num_nz,
+                MATRIX_FORMAT_COLUMN_WISE,
+                kHighsHessianFormatTriangular,
+                sense,
+                offset,
+                col_cost.as_ptr(),
+                col_lower.as_ptr(),
+                col_upper.as_ptr(),
+                row_lower.as_ptr(),
+                row_upper.as_ptr(),
+                a_start.as_ptr(),
+                a_index.as_ptr(),
+                a_value.as_ptr(),
+                q_start.as_ptr(),
+                q_index.as_ptr(),
+                q_value.as_ptr(),
+                if is_mip { integrality.as_ptr() } else { null() }
+            ))
+        }
+        .expect("Highs_passModel failed");
+
+        // An invalid basis (e.g. after a modification of the model) is not worth copying
+        let mut validity = kHighsBasisValidityInvalid;
+        let status = unsafe {
+            Highs_getIntInfoValue(self.as_ptr(), c"basis_validity".as_ptr(), &mut validity)
+        };
+        if status == STATUS_OK && validity == kHighsBasisValidityValid {
+            let mut col_status: Vec<HighsInt> = vec![0; num_col];
+            let mut row_status: Vec<HighsInt> = vec![0; num_row];
+            unsafe {
+                Highs_getBasis(
+                    self.as_ptr(),
+                    col_status.as_mut_ptr(),
+                    row_status.as_mut_ptr(),
+                );
+                // An inconsistent basis is rejected by HiGHS: the clone then starts from scratch.
+                Highs_setBasis(highs.mut_ptr(), col_status.as_ptr(), row_status.as_ptr());
+            }
+        }
+
+        let mut clone = Self {
+            highs,
+            linear_objective_cache: vec![],
+        };
+        for objective in &self.linear_objective_cache {
+            // Fails if the model changed since the objective was added: the original only errors at solve
+            let _ = clone.try_add_linear_objective(objective.clone());
+        }
+        clone
     }
 }
 
@@ -1659,14 +1792,12 @@ impl SolvedModel {
     }
 
     /// Number of variables
-    #[allow(dead_code)]
-    fn num_cols(&self) -> usize {
+    pub fn num_cols(&self) -> usize {
         self.highs.num_cols().expect("invalid number of columns")
     }
 
     /// Number of constraints
-    #[allow(dead_code)]
-    fn num_rows(&self) -> usize {
+    pub fn num_rows(&self) -> usize {
         self.highs.num_rows().expect("invalid number of rows")
     }
 }
