@@ -8,7 +8,7 @@ fn add_rows_and_columns() {
     let x = model.add_col(1., 0..=10, []);
     // The new columns and rows are numbered from num_cols and num_rows before the call
     let first_col = model.num_cols();
-    model.add_columns([0..=10]);
+    model.add_columns(std::iter::once(0..=10));
     let y = Col::from(first_col);
     model.change_column_cost(y, 2.);
     model.add_row(..=7., [(x, 3.), (y, 1.)]);
