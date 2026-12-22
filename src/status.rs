@@ -171,6 +171,34 @@ impl TryFrom<c_int> for HighsSolutionStatus {
     }
 }
 
+/// The status of a bound of a column or row that is part of an IIS.
+#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Ord, Eq)]
+pub enum HighsIisBoundStatus {
+    /// The column or row is free
+    Free = kHighsIisBoundFree as isize,
+    /// The lower bound is part of the IIS
+    Lower = kHighsIisBoundLower as isize,
+    /// The upper bound is part of the IIS
+    Upper = kHighsIisBoundUpper as isize,
+    /// Both bounds are part of the IIS
+    Boxed = kHighsIisBoundBoxed as isize,
+}
+
+impl TryFrom<c_int> for HighsIisBoundStatus {
+    type Error = InvalidStatus;
+
+    fn try_from(value: c_int) -> Result<Self, Self::Error> {
+        #[allow(non_upper_case_globals)]
+        match value {
+            kHighsIisBoundFree => Ok(Self::Free),
+            kHighsIisBoundLower => Ok(Self::Lower),
+            kHighsIisBoundUpper => Ok(Self::Upper),
+            kHighsIisBoundBoxed => Ok(Self::Boxed),
+            n => Err(InvalidStatus(n)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::HighsModelStatus;
