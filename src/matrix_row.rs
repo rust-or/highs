@@ -180,6 +180,7 @@ fn test_conversion() {
             rowlower: vec![-999., neg_inf],
             rowupper: vec![inf, 8880.],
             integrality: None,
+            linear_objectives: vec![],
             matrix: RowMatrix {
                 columns: vec![(vec![0], vec![666.]), (vec![0, 1], vec![777., 888.])],
             },
@@ -195,6 +196,7 @@ fn test_conversion() {
             rowlower: vec![-999., neg_inf],
             rowupper: vec![inf, 8880.],
             integrality: None,
+            linear_objectives: vec![],
             matrix: ColMatrix {
                 astart: vec![0, 1, 3],
                 aindex: vec![0, 0, 1],
@@ -219,6 +221,7 @@ impl From<Problem<RowMatrix>> for Problem<ColMatrix> {
             rowlower: pb.rowlower,
             rowupper: pb.rowupper,
             integrality: pb.integrality,
+            linear_objectives: pb.linear_objectives,
             matrix: pb.matrix.into(),
         }
     }
