@@ -148,6 +148,7 @@ pub struct Problem<MATRIX = ColMatrix> {
     rowlower: Vec<f64>,
     rowupper: Vec<f64>,
     integrality: Option<Vec<HighsInt>>,
+    linear_objectives: Vec<LinearObjective>,
     matrix: MATRIX,
 }
 
@@ -244,6 +245,28 @@ where
     pub fn get_column_cost(&self, col: Col) -> f64 {
         self.colcost[col.index()]
     }
+
+    /// Adds a linear objective, see [`Model::try_add_linear_objective`].
+    pub fn try_add_linear_objective(
+        &mut self,
+        objective: LinearObjective,
+    ) -> Result<(), LinearObjectiveError> {
+        objective.validate(self.num_cols())?;
+        self.linear_objectives.push(objective);
+
+        Ok(())
+    }
+
+    /// Same as [`Problem::try_add_linear_objective`], but panics on error.
+    pub fn add_linear_objective(&mut self, objective: LinearObjective) {
+        self.try_add_linear_objective(objective)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Removes all linear objectives.
+    pub fn clear_linear_objectives(&mut self) {
+        self.linear_objectives.clear();
+    }
 }
 
 fn bound_value<N: Into<f64> + Copy>(b: Bound<&N>) -> Option<f64> {
@@ -271,10 +294,49 @@ macro_rules! highs_call {
 pub struct Model {
     highs: HighsPtr,
     linear_objective_cache: Vec<LinearObjective>,
+    base_objective: Option<BaseObjective>,
 }
 
-/// A linear objective to add to a [`Model`].
-#[derive(Clone, Debug)]
+/// The column costs, sense and offset of a model with linear objectives.
+#[derive(Debug)]
+struct BaseObjective {
+    costs: Vec<f64>,
+    sense: HighsInt,
+    offset: f64,
+}
+
+/// A linear objective to add to a [`Model`] or a [`Problem`].
+///
+/// Linear objectives replace the column costs and the [`Sense`] of the model.
+/// The `blend_multi_objectives` option selects how they are combined:
+///
+/// - `true` (default): minimize their weighted sum.
+/// - `false`: optimize them one by one, by decreasing priority (lexicographic optimization).
+///   Priorities must be distinct and weights non-zero.
+///
+/// ```
+/// use highs::{LinearObjective, RowProblem, Sense};
+///
+/// let mut problem = RowProblem::new();
+/// let x = problem.add_column(0.0, 0.0..=10.0);
+/// let y = problem.add_column(0.0, 0.0..=10.0);
+/// problem.add_row(..=10.0, [(x, 1.0), (y, 1.0)]);
+///
+/// // Maximize x, then y
+/// let mut max_x = LinearObjective::new(vec![1.0, 0.0]);
+/// max_x.weight = -1.0;
+/// max_x.priority = 1;
+/// let mut max_y = LinearObjective::new(vec![0.0, 1.0]);
+/// max_y.weight = -1.0;
+/// problem.add_linear_objective(max_x);
+/// problem.add_linear_objective(max_y);
+///
+/// let mut model = problem.optimise(Sense::Minimise);
+/// model.set_option("blend_multi_objectives", false);
+/// let solved = model.solve();
+/// assert_eq!(solved.linear_objective_values(), Some(vec![10.0, 0.0]));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
 pub struct LinearObjective {
     /// One coefficient for each column in the model.
     pub coefficients: Vec<f64>,
@@ -284,15 +346,78 @@ pub struct LinearObjective {
     /// scale. A positive weight minimizes this objective and a negative weight
     /// maximizes it. Weight does not set lexicographic priority.
     pub weight: f64,
+    /// Constant term of the objective.
+    pub offset: f64,
+    /// How much this objective may degrade when optimizing the lower-priority ones.
+    /// Lexicographic only, disabled if negative.
+    ///
+    /// The tightest tolerance applies: set [`rel_tolerance`](Self::rel_tolerance) to a
+    /// negative value to use only this one.
+    pub abs_tolerance: f64,
+    /// Same as [`abs_tolerance`](Self::abs_tolerance), relative to the optimal value.
+    pub rel_tolerance: f64,
+    /// Higher priorities are optimized first. Lexicographic only.
+    pub priority: HighsInt,
 }
 
 impl LinearObjective {
-    /// Create a linear objective with blending weight 1.
+    /// Create a linear objective with weight 1, and zero offset, tolerances and priority.
     pub fn new(coefficients: Vec<f64>) -> Self {
         Self {
             coefficients,
             weight: 1.0,
+            offset: 0.0,
+            abs_tolerance: 0.0,
+            rel_tolerance: 0.0,
+            priority: 0,
         }
+    }
+
+    fn validate(&self, num_cols: usize) -> Result<(), LinearObjectiveError> {
+        if self.coefficients.len() != num_cols {
+            return Err(LinearObjectiveError::WrongCoefficientCount {
+                expected: num_cols,
+                actual: self.coefficients.len(),
+            });
+        }
+        for (field, values) in [
+            ("coefficients", self.coefficients.as_slice()),
+            ("weight", &[self.weight]),
+            ("offset", &[self.offset]),
+            ("abs_tolerance", &[self.abs_tolerance]),
+            ("rel_tolerance", &[self.rel_tolerance]),
+        ] {
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(LinearObjectiveError::NonFinite { field });
+            }
+        }
+        Ok(())
+    }
+
+    /// Give a zero coefficient to the columns added after the objective
+    fn extend_to(&mut self, num_cols: usize) {
+        if self.coefficients.len() < num_cols {
+            self.coefficients.resize(num_cols, 0.0);
+        }
+    }
+
+    fn add_to(&self, highs: &mut HighsPtr) -> Result<(), HighsStatus> {
+        // HiGHS reads one coefficient per column
+        if self.coefficients.len() != highs.num_cols()? {
+            return Err(HighsStatus::Error);
+        }
+        unsafe {
+            highs_call!(Highs_addLinearObjective(
+                highs.mut_ptr(),
+                self.weight,
+                self.offset,
+                self.coefficients.as_ptr(),
+                self.abs_tolerance,
+                self.rel_tolerance,
+                self.priority
+            ))
+        }?;
+        Ok(())
     }
 }
 
@@ -306,7 +431,13 @@ pub enum LinearObjectiveError {
         /// Number of coefficients supplied by the objective.
         actual: usize,
     },
-    /// HiGHS rejected the objective.
+    /// A value is infinite or NaN.
+    NonFinite {
+        /// The invalid [`LinearObjective`] field.
+        field: &'static str,
+    },
+    /// HiGHS rejected the objective, e.g. because the model is quadratic or, in lexicographic
+    /// mode, because its priority is already used.
     Highs(HighsStatus),
 }
 
@@ -317,6 +448,7 @@ impl std::fmt::Display for LinearObjectiveError {
                 f,
                 "linear objective has {actual} coefficients; expected {expected}"
             ),
+            Self::NonFinite { field } => write!(f, "linear objective has a non-finite {field}"),
             Self::Highs(status) => write!(f, "HiGHS rejected the linear objective: {status:?}"),
         }
     }
@@ -329,6 +461,7 @@ impl std::error::Error for LinearObjectiveError {}
 pub struct SolvedModel {
     highs: HighsPtr,
     linear_objective_cache: Vec<LinearObjective>,
+    base_objective: Option<BaseObjective>,
 }
 
 /// The kind of values a variable (column) may take.
@@ -474,6 +607,9 @@ impl Model {
     pub fn set_sense(&mut self, sense: Sense) {
         let ret = unsafe { Highs_changeObjectiveSense(self.highs.mut_ptr(), sense as c_int) };
         assert_eq!(ret, STATUS_OK, "changeObjectiveSense failed");
+        if let Some(base) = &mut self.base_objective {
+            base.sense = sense as HighsInt;
+        }
     }
 
     /// Gets the number of columns in the model
@@ -507,11 +643,13 @@ impl Model {
     pub fn try_new<P: Into<Problem<ColMatrix>>>(problem: P) -> Result<Self, HighsStatus> {
         let mut highs = HighsPtr::default();
         highs.make_quiet();
-        Self::pass_problem(&mut highs, &problem.into())?;
-        Ok(Self {
+        let mut model = Self {
             highs,
             linear_objective_cache: vec![],
-        })
+            base_objective: None,
+        };
+        model.pass_problem(problem.into())?;
+        Ok(model)
     }
 
     /// Replaces the model with the given problem, but keeps the HiGHS instance and its options.
@@ -539,7 +677,11 @@ impl Model {
     ) -> Result<(), HighsStatus> {
         let problem = problem.into();
         self.try_clear_model()?;
-        Self::pass_problem(&mut self.highs, &problem)?;
+        if let Err(e) = self.pass_problem(problem) {
+            // The variables and constraints may be there already if an objective is rejected
+            self.try_clear_model()?;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -558,6 +700,7 @@ impl Model {
     /// Returns the error status value if HIGHS returned an error status.
     pub fn try_clear_model(&mut self) -> Result<(), HighsStatus> {
         self.linear_objective_cache.clear();
+        self.base_objective = None;
         unsafe { highs_call!(Highs_clearModel(self.highs.mut_ptr())) }?;
         Ok(())
     }
@@ -582,17 +725,15 @@ impl Model {
         Ok(())
     }
 
-    /// Pass the problem data to a HiGHS instance with an empty model
-    fn pass_problem(
-        highs: &mut HighsPtr,
-        problem: &Problem<ColMatrix>,
-    ) -> Result<HighsStatus, HighsStatus> {
+    /// Pass the problem data to an empty model
+    fn pass_problem(&mut self, problem: Problem<ColMatrix>) -> Result<(), HighsStatus> {
         log::debug!(
             "Adding a problem with {} variables and {} constraints to HiGHS",
             problem.num_cols(),
             problem.num_rows()
         );
         let offset = 0.0;
+        let highs = &mut self.highs;
         unsafe {
             if let Some(integrality) = &problem.integrality {
                 highs_call!(Highs_passMip(
@@ -632,7 +773,14 @@ impl Model {
                     problem.matrix.avalue.as_ptr()
                 ))
             }
+        }?;
+        let num_cols = problem.num_cols();
+        for mut objective in problem.linear_objectives {
+            objective.extend_to(num_cols);
+            objective.add_to(&mut self.highs)?;
+            self.linear_objective_cache.push(objective);
         }
+        Ok(())
     }
 
     /// Prevents writing anything to the standard output or to files when solving the model
@@ -699,10 +847,20 @@ impl Model {
 
     /// Find the optimal value for the problem, return an error if the problem is incoherent
     pub fn try_solve(mut self) -> Result<SolvedModel, HighsStatus> {
-        unsafe { highs_call!(Highs_run(self.highs.mut_ptr())) }.map(|_| SolvedModel {
+        self.run()?;
+        Ok(SolvedModel {
             highs: self.highs,
             linear_objective_cache: self.linear_objective_cache,
+            base_objective: self.base_objective,
         })
+    }
+
+    fn run(&mut self) -> Result<(), HighsStatus> {
+        if !self.linear_objective_cache.is_empty() {
+            self.prepare_linear_objectives()?;
+        }
+        unsafe { highs_call!(Highs_run(self.highs.mut_ptr())) }?;
+        Ok(())
     }
 
     /// Find the optimal value for the problem, keeping the model alive.
@@ -727,7 +885,7 @@ impl Model {
     ///
     /// Returns the resulting model status, or the error status value if HIGHS returned an error status.
     pub fn try_solve_in_place(&mut self) -> Result<HighsModelStatus, HighsStatus> {
-        unsafe { highs_call!(Highs_run(self.highs.mut_ptr())) }?;
+        self.run()?;
         Ok(self.status())
     }
 
@@ -741,8 +899,18 @@ impl Model {
     /// If an error occurs (e.g. the model is infeasible) then the returned value may be zero.
     /// It is also zero when there is no current solution: before the first solve, after
     /// [`Model::clear_solver`], or after any change to the model. Check [`Model::status`] first.
+    ///
+    /// Always zero with several lexicographic objectives:
+    /// use [`Model::linear_objective_values`] instead.
     pub fn objective_value(&self) -> f64 {
         self.highs.objective_value()
+    }
+
+    /// The value of each linear objective after the last solve,
+    /// see [`SolvedModel::linear_objective_values`].
+    pub fn linear_objective_values(&self) -> Option<Vec<f64>> {
+        self.highs
+            .linear_objective_values(&self.linear_objective_cache)
     }
 
     /// The solution found by the last solve.
@@ -796,8 +964,9 @@ impl Model {
         Ok(Row((self.highs.num_rows()? - 1) as c_int))
     }
 
-    /// Add a linear objective to the model using HiGHS' default objective
-    /// offset, tolerances, and priority.
+    /// Add a linear objective to the model.
+    ///
+    /// Columns added later get a zero coefficient in it.
     ///
     /// The objective's weight scales its contribution to the blended objective.
     /// For example, a negative weight maximizes that objective while the model
@@ -827,28 +996,131 @@ impl Model {
         &mut self,
         objective: LinearObjective,
     ) -> Result<(), LinearObjectiveError> {
-        let expected = self.num_cols();
-        if objective.coefficients.len() != expected {
-            return Err(LinearObjectiveError::WrongCoefficientCount {
-                expected,
-                actual: objective.coefficients.len(),
-            });
-        }
-
-        unsafe {
-            highs_call!(Highs_addLinearObjective(
-                self.highs.mut_ptr(),
-                objective.weight,
-                0.0,
-                objective.coefficients.as_ptr(),
-                0.0,
-                0.0,
-                0
-            ))
-        }
-        .map_err(LinearObjectiveError::Highs)?;
-
+        objective.validate(self.num_cols())?;
+        objective
+            .add_to(&mut self.highs)
+            .map_err(LinearObjectiveError::Highs)?;
         self.linear_objective_cache.push(objective);
+
+        Ok(())
+    }
+
+    /// Same as [`Model::try_add_linear_objective`], but panics on error.
+    pub fn add_linear_objective(&mut self, objective: LinearObjective) {
+        self.try_add_linear_objective(objective)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Removes all linear objectives and restores the column costs and sense of the model.
+    ///
+    /// # Panics
+    ///
+    /// If HIGHS returns an error status value.
+    pub fn clear_linear_objectives(&mut self) {
+        self.try_clear_linear_objectives()
+            .unwrap_or_else(|e| panic!("HiGHS error: {e:?}"))
+    }
+
+    /// Tries to remove all linear objectives and restore the column costs and sense of the model.
+    ///
+    /// Returns the error status value if HIGHS returned an error status.
+    pub fn try_clear_linear_objectives(&mut self) -> Result<(), HighsStatus> {
+        unsafe { highs_call!(Highs_clearLinearObjectives(self.highs.mut_ptr())) }?;
+        self.linear_objective_cache.clear();
+        if let Some(base) = self.base_objective.take() {
+            let highs = self.highs.mut_ptr();
+            unsafe {
+                highs_call!(Highs_changeObjectiveSense(highs, base.sense))?;
+                highs_call!(Highs_changeObjectiveOffset(highs, base.offset))?;
+                if !base.costs.is_empty() {
+                    highs_call!(Highs_changeColsCostByRange(
+                        highs,
+                        0,
+                        c(base.costs.len() - 1),
+                        base.costs.as_ptr()
+                    ))?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// To be called before solving a model with linear objectives
+    fn prepare_linear_objectives(&mut self) -> Result<(), HighsStatus> {
+        let mut blend: HighsInt = 0;
+        unsafe {
+            highs_call!(Highs_getBoolOptionValue(
+                self.as_ptr(),
+                c"blend_multi_objectives".as_ptr(),
+                &mut blend
+            ))
+        }?;
+
+        if blend == 0 && self.linear_objective_cache.iter().any(|o| o.weight == 0.) {
+            log::error!("lexicographic optimization requires non-zero objective weights");
+            return Err(HighsStatus::Error);
+        }
+
+        let num_cols = self.highs.num_cols()?;
+        if self
+            .linear_objective_cache
+            .iter()
+            .any(|o| o.coefficients.len() < num_cols)
+        {
+            let mut objectives = self.linear_objective_cache.clone();
+            unsafe { highs_call!(Highs_clearLinearObjectives(self.highs.mut_ptr())) }?;
+            for objective in &mut objectives {
+                objective.extend_to(num_cols);
+                objective.add_to(&mut self.highs)?;
+            }
+            self.linear_objective_cache = objectives;
+        }
+
+        self.save_base_objective()
+    }
+
+    /// Save the parts of the base objective that are only in HiGHS
+    fn save_base_objective(&mut self) -> Result<(), HighsStatus> {
+        let num_cols = self.highs.num_cols()?;
+        let mut base = match self.base_objective.take() {
+            Some(base) => base,
+            None => {
+                let (mut sense, mut offset) = (0, 0.);
+                unsafe {
+                    highs_call!(Highs_getObjectiveSense(self.as_ptr(), &mut sense))?;
+                    highs_call!(Highs_getObjectiveOffset(self.as_ptr(), &mut offset))?;
+                }
+                BaseObjective {
+                    costs: vec![],
+                    sense,
+                    offset,
+                }
+            }
+        };
+
+        let num_saved = base.costs.len();
+        if num_saved < num_cols {
+            base.costs.resize(num_cols, 0.);
+            let (mut num_col, mut num_nz) = (0, 0);
+            unsafe {
+                highs_call!(Highs_getColsByRange(
+                    self.as_ptr(),
+                    c(num_saved),
+                    c(num_cols - 1),
+                    &mut num_col,
+                    base.costs[num_saved..].as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    &mut num_nz,
+                    null_mut(),
+                    null_mut(),
+                    null_mut()
+                ))
+            }?;
+        }
+
+        self.base_objective = Some(base);
         Ok(())
     }
 
@@ -1189,6 +1461,13 @@ impl Model {
             ))
             .unwrap_or_else(|e| panic!("HiGHS error: {e:?}"));
         }
+        if let Some(saved) = self.saved_cost_mut(col) {
+            *saved = cost;
+        }
+    }
+
+    fn saved_cost_mut(&mut self, col: Col) -> Option<&mut f64> {
+        self.base_objective.as_mut()?.costs.get_mut(col.index())
     }
 
     /// Updates the bounds of a column
@@ -1226,7 +1505,11 @@ impl Model {
     ///
     /// If the column does not exist.
     pub fn get_column_cost(&self, col: Col) -> f64 {
-        self.column_data(col).0
+        let saved = self.base_objective.as_ref();
+        match saved.and_then(|base| base.costs.get(col.index())) {
+            Some(&cost) => cost,
+            None => self.column_data(col).0,
+        }
     }
 
     /// `(cost, lower, upper)` of a column
@@ -1438,16 +1721,18 @@ impl From<SolvedModel> for Model {
         Self {
             highs: solved.highs,
             linear_objective_cache: solved.linear_objective_cache,
+            base_objective: solved.base_objective,
         }
     }
 }
 
 /// Cloning a model copies its problem data (variables, constraints, integrality, Hessian,
-/// objective sense and offset) and, when it has a valid basis, that basis,
+/// linear objectives, objective sense and offset) and, when it has a valid basis, that basis,
 /// so that solving the clone warm-starts from it.
 /// A model modified since its last solve has no valid basis.
 ///
-/// Solver options are **not** copied: set them again on the clone.
+/// Solver options (including `blend_multi_objectives`) are **not** copied:
+/// set them again on the clone.
 impl Clone for Model {
     fn clone(&self) -> Self {
         let num_col = self.num_cols();
@@ -1501,6 +1786,11 @@ impl Clone for Model {
             ))
         }
         .expect("Highs_getModel failed");
+        if let Some(base) = &self.base_objective {
+            sense = base.sense;
+            offset = base.offset;
+            col_cost[..base.costs.len()].copy_from_slice(&base.costs);
+        }
 
         let mut highs = HighsPtr::default();
         highs.make_quiet();
@@ -1511,7 +1801,7 @@ impl Clone for Model {
                 out_num_col,
                 out_num_row,
                 out_num_nz,
-                out_q_num_nz,
+                0,
                 MATRIX_FORMAT_COLUMN_WISE,
                 kHighsHessianFormatTriangular,
                 sense,
@@ -1524,13 +1814,38 @@ impl Clone for Model {
                 a_start.as_ptr(),
                 a_index.as_ptr(),
                 a_value.as_ptr(),
-                q_start.as_ptr(),
-                q_index.as_ptr(),
-                q_value.as_ptr(),
+                null(),
+                null(),
+                null(),
                 if is_mip { integrality.as_ptr() } else { null() }
             ))
         }
         .expect("Highs_passModel failed");
+
+        // Before the Hessian HiGHS refuses to add a linear objective to a QP,
+        // but accepts a Hessian on a model with linear objectives.
+        let mut linear_objective_cache = self.linear_objective_cache.clone();
+        for objective in &mut linear_objective_cache {
+            objective.extend_to(num_col);
+            objective
+                .add_to(&mut highs)
+                .expect("Highs_addLinearObjective failed");
+        }
+
+        if out_q_num_nz > 0 {
+            unsafe {
+                highs_call!(Highs_passHessian(
+                    highs.mut_ptr(),
+                    out_num_col,
+                    out_q_num_nz,
+                    kHighsHessianFormatTriangular,
+                    q_start.as_ptr(),
+                    q_index.as_ptr(),
+                    q_value.as_ptr()
+                ))
+            }
+            .expect("Highs_passHessian failed");
+        }
 
         // An invalid basis (e.g. after a modification of the model) is not worth copying
         let mut validity = kHighsBasisValidityInvalid;
@@ -1551,15 +1866,11 @@ impl Clone for Model {
             }
         }
 
-        let mut clone = Self {
+        Self {
             highs,
-            linear_objective_cache: vec![],
-        };
-        for objective in &self.linear_objective_cache {
-            // Fails if the model changed since the objective was added: the original only errors at solve
-            let _ = clone.try_add_linear_objective(objective.clone());
+            linear_objective_cache,
+            base_objective: None,
         }
-        clone
     }
 }
 
@@ -1638,6 +1949,30 @@ impl HighsPtr {
         unsafe { Highs_getObjectiveValue(self.ptr()) }
     }
 
+    /// Evaluate linear objectives in the current solution, if it is feasible
+    fn linear_objective_values(&self, objectives: &[LinearObjective]) -> Option<Vec<f64>> {
+        let mut solution_status = SOLUTION_STATUS_NONE;
+        let status = unsafe {
+            Highs_getIntInfoValue(
+                self.ptr(),
+                c"primal_solution_status".as_ptr(),
+                &mut solution_status,
+            )
+        };
+
+        if status != STATUS_OK || solution_status != SOLUTION_STATUS_FEASIBLE {
+            return None;
+        }
+
+        let solution = self.get_solution();
+        let value = |objective: &LinearObjective| {
+            let terms = objective.coefficients.iter().zip(solution.columns());
+            objective.offset + terms.map(|(c, x)| c * x).sum::<f64>()
+        };
+
+        Some(objectives.iter().map(value).collect())
+    }
+
     fn get_solution(&self) -> Solution {
         let cols = self.num_cols().expect("invalid number of columns");
         let rows = self.num_rows().expect("invalid number of rows");
@@ -1680,8 +2015,19 @@ impl SolvedModel {
     /// Get the objective value for the solution.
     ///
     /// If an error occurs (e.g. the model is infeasible) then the returned value may be zero.
+    ///
+    /// Always zero with several lexicographic objectives,
+    /// use [`SolvedModel::linear_objective_values`] instead.
     pub fn objective_value(&self) -> f64 {
         self.highs.objective_value()
+    }
+
+    /// The value of each linear objective (with offset, without weight), in insertion order.
+    ///
+    /// Returns `None` if there is no feasible solution.
+    pub fn linear_objective_values(&self) -> Option<Vec<f64>> {
+        self.highs
+            .linear_objective_values(&self.linear_objective_cache)
     }
 
     /// The model status of the solution. Should be Optimal if everything went well.
