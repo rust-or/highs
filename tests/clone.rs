@@ -143,17 +143,17 @@ fn overwrite_then_clone() {
     assert_eq!(clone.solve().get_solution().columns(), &[0., 0.]);
 }
 
-/// Adding a column after a linear objective leaves the objective with too few coefficients.
-/// HiGHS accepts the model anyway, so `clone()` must not panic.
+/// Adding a column after a linear objective leaves the objective with too few coefficients
+/// until the next solve: `clone()` must not panic.
 #[test]
 fn objective_then_add_col_then_clone() {
     let mut model = model_with_extra_objective();
-    model.add_col(0., 0..=1, []); // now 3 columns, but the cached objective has 2 coefficients
+    model.add_col(0., 0..=1, []); // now 3 columns, but the objective has 2 coefficients
     let _ = model.clone();
 }
 
-/// HiGHS refuses a linear objective on a QP, so replaying the objective cache fails.
-/// The original model only errors at solve time, so `clone()` must not panic.
+/// HiGHS refuses to add a linear objective to a QP, but accepts a Hessian on a model that has
+/// linear objectives: `clone()` must pass them in that order, and not panic.
 #[test]
 fn objective_then_hessian_then_clone() {
     let mut model = model_with_extra_objective();
